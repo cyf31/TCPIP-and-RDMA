@@ -1,0 +1,29 @@
+# 锁定实验流
+ip.addr == 192.168.164.128 && ip.addr == 192.168.164.129 && tcp.port == 8000
+tcp.stream eq 0
+
+# SYN / 握手
+tcp.flags.syn == 1 && tcp.flags.ack == 0
+tcp.flags.syn == 1 && tcp.flags.ack == 1
+
+# 重传 / 重复ACK / 乱序
+tcp.analysis.retransmission
+tcp.analysis.fast_retransmission
+tcp.analysis.spurious_retransmission
+tcp.analysis.duplicate_ack
+tcp.analysis.out_of_order
+
+# 零窗口 / 窗口更新
+tcp.analysis.zero_window
+tcp.analysis.zero_window_probe
+tcp.analysis.window_full
+tcp.analysis.window_update
+tcp.window_size_value == 0
+
+# RST / FIN
+tcp.flags.reset == 1
+tcp.flags.fin == 1
+tcp.analysis.connection_reset
+
+# 综合异常
+tcp.analysis.flags && !tcp.analysis.window_update
