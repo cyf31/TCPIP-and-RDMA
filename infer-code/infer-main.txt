@@ -1,0 +1,97 @@
+1. 登录 & 环境自检（3、4 各执行一遍）
+# ---------- 在 3 和 4 上都执行 ----------
+npu-smi info                      # 8 卡都在，Health=OK
+docker images | grep DeepSeekV4-flash-0731      # 镜像存在（quay.io/ascend/... 那行）
+ls -ld /data01/models/DeepSeek-V4-Flash-0731-w8a8   # 权重目录存在
+ss -ltnp | grep -E ':(7100|7101|7102|7103|7104|7105|7106|7107|18020)\b'
+                                  # ↑ 如果上面的端口已经有 LISTEN，说明服务已经在跑，
+                                  #    不要重复拉起，直接跳到「第 5 节 验证」
+
+⚠️ 判断「是否已在跑」别只看 docker ps：
+引擎在容器内启动，ss 端口有 LISTEN 才算数。另外 HBM 占用 ≈96%（63G/64G）也说明权重已被加载。
+
+2. 拉起 P（3 节点，kv_producer）
+# ---------- 在 3 上 ----------
+# ① 起/重建长驻容器 pd3（脚本内部会先 docker rm -f pd3 再重建，可重复执行）
+bash /root/pd_c/pd_docker_p3.sh
+
+# ② 在容器内后台起 4 个 P 引擎（DP4×TP2，卡 0-1/2-3/4-5/6-7，端口 7100-7103）
+docker exec -d pd3 bash -lc 'cd /root/pd_c && nohup python3 pd_p_launch3.py > p_launch.log 2>&1 &'
+
+# ③ 等就绪（模型 294G，首次加载约 10-20 分钟；反复执行以下命令观察）
+docker exec pd3 tail -n 15 /root/pd_c/p_launch.log
+#     看到 "Application startup complete." / "Started server process" 即引擎 ready
+
+# ④ 确认 4 个引擎端口都监听
+ss -ltnp | grep -E ':(7100|7101|7102|7103)\b'
+#     期望输出 4 行 LISTEN，进程名 vllm
+
+3. 拉起 D（4 节点，kv_consumer）
+# ---------- 在 4 上 ----------
+# ① 起/重建长驻容器 pd4
+bash /root/pd_c/pd_docker_d4.sh
+
+# ② 在容器内后台起 8 个 D 引擎（DP8×TP1，每卡 1 实例，端口 7100-7107）
+#    参数含义：pd_d_launch4.py <engine_id> <kv_port>，2 30200 是现场真值勿改
+docker exec -d pd4 bash -lc 'cd /root/pd_c && nohup python3 pd_d_launch4.py 2 30200 > d_launch.log 2>&1 &'
+
+# ③ 等就绪（观察 d_launch.log，与 P 并行加载）
+docker exec pd4 tail -n 15 /root/pd_c/d_launch.log
+
+# ④ 确认 8 个引擎端口都监听
+ss -ltnp | grep -E ':(710[0-7])\b'
+#     期望输出 8 行 LISTEN
+
+4. 拉起 Proxy（3 节点，端口 18020）
+前提：P 的 4 个引擎、D 的 8 个引擎全部就绪。
+
+# ---------- 在 3 上 ----------
+# ① 准备 proxy 长驻容器（若 proxy_pd 已存在可直接复用；container 依赖 fastapi/httpx/uvicorn，vllm 镜像自带）
+docker rm -f proxy_pd 2>/dev/null
+docker run -d --name proxy_pd --network host --privileged \
+  -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e VLLM_PLUGINS= \
+  -v /root/pd_c:/root/pd_c \
+  10.118.242.120:5000/vllm-ascend:DeepSeekV4-flash-0731 bash -c 'sleep infinity'
+
+# ② 在容器内后台起 proxy（1P1D：prefiller 只 3×4，decode 只 4×8）
+docker exec -d proxy_pd bash -lc 'cd /root/pd_c && nohup python3 load_balance_proxy_server_example.py --host 0.0.0.0 --port 18020 --prefiller-hosts 10.18.41.3 10.18.41.3 10.18.41.3 10.18.41.3 --prefiller-ports 7100 7101 7102 7103 --decoder-hosts 10.18.41.4 10.18.41.4 10.18.41.4 10.18.41.4 10.18.41.4 10.18.41.4 10.18.41.4 10.18.41.4 --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107 > proxy.log 2>&1 &'
+#   ↑ 这是「紧凑单行版」，逐行敲 OK；展开看等价于：
+#      --prefiller-hosts  10.18.41.3 ×4（P 的 4 引擎）
+#      --prefiller-ports  7100 7101 7102 7103
+#      --decoder-hosts    10.18.41.4 ×8（D 的 8 引擎）
+#      --decoder-ports    7100 7101 7102 7103 7104 7105 7106 7107
+
+# ③ 健康检查
+curl -s http://127.0.0.1:18020/healthcheck
+#     期望：{"status":"ok","prefill_instances":4,"decode_instances":8}
+
+5. 验证（在 3 上）
+
+# ① 端到端推理（走完整 P→KV 传输→D 链路）
+curl -s -m 150 -X POST http://127.0.0.1:18020/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek_v4","messages":[{"role":"user","content":"1+1=? 直接回答数字"}],"max_tokens":16}'
+#     期望返回 JSON，choices[0].message.content = "2"，finish_reason = "stop"
+
+# ② 检查 KV 传输故障（必须全 0；>0 说明 KV 传输有问题）
+docker exec pd3 bash -lc "grep -c '103902\|pulling' /root/pd_c/p_launch.log 2>/dev/null"
+docker exec pd4 bash -lc "grep -c '103902\|pulling' /root/pd_c/d_launch.log  2>/dev/null"
+#     grep -c 无匹配时输出 0 且退出码 1，属正常，看数字即可
+
+# ③ 从第三方机器也能访问（N 是任何能路由到 10.118 的机器）
+curl -s -m 150 -X POST http://10.18.41.3:18020/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek_v4","messages":[{"role":"user","content":"你好，用一句话自我介绍"}],"max_tokens":32}'
+
+6. 停止 / 清理（反方向来：Proxy → D → P）
+# ① 停 proxy（3）
+docker exec proxy_pd bash -lc 'pkill -f load_balance_proxy_server_example; pkill -f proxy.py; true'
+
+# ② 停 D 引擎（4）
+docker exec pd4 bash -lc 'pkill -f pd_d_launch4; pkill -f "vllm serve"; true'
+
+# ③ 停 P 引擎（3）
+docker exec pd3 bash -lc 'pkill -f pd_p_launch3; pkill -f "vllm serve"; true'
+
+# ④ （可选）删容器，下次重新拉起
+docker rm -f proxy_pd pd3 pd4
